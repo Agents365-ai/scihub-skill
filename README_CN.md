@@ -138,35 +138,6 @@ python3 <skill-dir>/selftest.py
 `network`、`unexpected` 和 `not-pdf` 是临时问题，晚些时候重跑一次即可。遇到 `blocked`
 （DDoS-Guard 拦截）要等几个小时再重跑，不要尝试绕过。每种类型的下一步见 `SKILL.md` 中的表格。
 
-## 💖 支持
-
-如果这个项目对你有帮助，欢迎打赏支持作者：
-
-<table>
-  <tr>
-    <td align="center">
-      <img src="https://raw.githubusercontent.com/Agents365-ai/images_payment/main/qrcode/wechat-pay.png" width="180" alt="微信支付">
-      <br>
-      <b>微信支付</b>
-    </td>
-    <td align="center">
-      <img src="https://raw.githubusercontent.com/Agents365-ai/images_payment/main/qrcode/alipay.png" width="180" alt="支付宝">
-      <br>
-      <b>支付宝</b>
-    </td>
-    <td align="center">
-      <img src="https://raw.githubusercontent.com/Agents365-ai/images_payment/main/qrcode/buymeacoffee.png" width="180" alt="Buy Me a Coffee">
-      <br>
-      <b>Buy Me a Coffee</b>
-    </td>
-    <td align="center">
-      <img src="https://raw.githubusercontent.com/Agents365-ai/images_payment/main/awarding/award.gif" width="180" alt="打赏作者">
-      <br>
-      <b>打赏作者</b>
-    </td>
-  </tr>
-</table>
-
 ## 👤 作者
 
 **Agents365-ai**
