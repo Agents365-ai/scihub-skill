@@ -1,0 +1,21 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Downloads, run records and session state (never commit)
+*.pdf
+*.part
+*.log
+batch-report.json*
+scihub-browser-state.json
+scihub-last-request*
+
+# Local notes and secrets
+CLAUDE.md
+local.md
+.env

@@ -1,0 +1,77 @@
+# SkillSpector baseline — findings listed here are suppressed on future scans.
+# Edit 'reason' fields and add glob 'rules' as needed. See docs/SUPPRESSION.md.
+version: 1
+rules: []
+fingerprints:
+- hash: sha256:7063bbcd017c6a3e
+  rule_id: AST4
+  file: scihub.py
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:739f21cdc9b29463
+  rule_id: AST4
+  file: scihub.py
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:2a5a065673403b6c
+  rule_id: AST4
+  file: scihub.py
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:320a69e1c9209a6c
+  rule_id: AST4
+  file: scihub.py
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:7fcb37d4b28d3b22
+  rule_id: AST4
+  file: scihub.py
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:6e8e8bf4f29e9508
+  rule_id: AST4
+  file: scihub.py
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:842c4f8504cba983
+  rule_id: TT3
+  file: scihub.py
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:c7dbabd357c94813
+  rule_id: TT2
+  file: selftest.py
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:f48d2436fe0cd16e
+  rule_id: TT2
+  file: selftest.py
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:1c4aaa0fbec4bd5b
+  rule_id: OH1
+  file: scihub.py
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:92dda720a4a818db
+  rule_id: OH1
+  file: scihub.py
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:0a74546b989798aa
+  rule_id: OH1
+  file: scihub.py
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:f2d101fb2dae1302
+  rule_id: OH1
+  file: scihub.py
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:7925dc3c25700f37
+  rule_id: PE1
+  file: SKILL.md
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:c9fb2dbd29b86377
+  rule_id: TM1
+  file: README.md
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:5644fba33f861b5b
+  rule_id: TM1
+  file: README.md
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:09a77a1b5e0f6d19
+  rule_id: TM1
+  file: README_CN.md
+  reason: Accepted finding (auto-generated baseline)
+- hash: sha256:790db880bcc1461d
+  rule_id: TM1
+  file: scihub.py
+  reason: Accepted finding (auto-generated baseline)
