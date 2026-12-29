@@ -8,9 +8,9 @@
 
 [English](README.md) · **中文**
 
-没有开放获取版本时，从 Sci-Hub 下载论文 PDF，确认文件就是你要的那篇，还可以挂到 scira
-文献库的条目上。可以下载单篇，也可以用 TSV 列表批量下载，中断后能续跑。scira 不是必需的，
-没有它，核验过的 PDF 会直接存进文件夹。
+没有开放获取版本时，从 Sci-Hub 下载论文 PDF，并确认文件就是你要的那篇。
+可以下载单篇，也可以用 TSV 列表批量下载，中断后能续跑。结果是一个文件夹，里面有核验过的 PDF 和
+一份 JSON 报告。
 
 Sci-Hub 提供付费论文的副本，并未得到出版商许可。能不能用，取决于你所在地的法律和所在机构的
 规定。请自行决定，并对自己的使用负责。本项目与 Sci-Hub 无关，也不存放任何论文。
@@ -45,7 +45,7 @@ git clone https://github.com/Agents365-ai/scihub-skill.git ~/.openclaw/skills/sc
 克隆到对应的技能目录即可。下文用 `<skill-dir>` 表示克隆后的路径。脚本也可以脱离 agent 单独运行。
 更新时在该目录运行 `git pull`。
 
-你自己的约定（任务运行方式、日志路径、接下来用哪个付费服务）写在 `~/.config/scihub/local.md`。
+你自己的约定（任务运行方式、日志和输出路径）写在 `~/.config/scihub/local.md`。
 这是一份格式自由的笔记，文件存在时 agent 会读取。它不在本目录里，所以分享技能时不会带出去。
 
 ## 依赖
@@ -56,7 +56,6 @@ git clone https://github.com/Agents365-ai/scihub-skill.git ~/.openclaw/skills/sc
 - poppler（`pdfinfo`、`pdftotext`、`pdftoppm`），用来检查 PDF：
   `brew install poppler` 或 `apt install poppler-utils`
 - 可选：`tesseract`，识别没有文字层的扫描版 PDF。
-- 可选：`PATH` 中有 `scira`，只用于 `--attach` 和条目检查。
 
 ## 获取 PDF 的顺序
 
@@ -66,11 +65,11 @@ git clone https://github.com/Agents365-ai/scihub-skill.git ~/.openclaw/skills/sc
 2. Unpaywall 收录的机构库副本。
 3. Europe PMC 或 PMC（论文属于开放获取子集时）。
 4. **本技能。**
-5. 要花钱或积分的途径，例如馆际互借或科研通（ablesci）。
+5. 要花钱或积分的途径，例如馆际互借或付费文献传递。
 
 ## 快速开始
 
-单篇（加 `--attach <条目>` 可挂到 scira 条目）：
+单篇：
 
 ```bash
 python3 <skill-dir>/scihub.py fetch 10.1038/s41586-022-05141-x --outdir ~/papers
@@ -79,7 +78,7 @@ python3 <skill-dir>/scihub.py fetch 10.1038/s41586-022-05141-x --outdir ~/papers
 输入可以是 DOI、doi.org 或出版商网址、PMID 或 PMCID，脚本会先转成 DOI 再访问网站。每篇需要
 20 到 90 秒，结束时输出一份 JSON 报告。
 
-多篇：写一个 TSV，每行一篇，格式为 `标识符 [TAB scira 条目 [TAB 预期标题]]`，然后在后台运行：
+多篇：写一个 TSV，每行一篇，格式为 `标识符 [TAB 预期标题]`，然后在后台运行：
 
 ```bash
 mkdir -p ~/papers
@@ -94,20 +93,18 @@ nohup python3 <skill-dir>/scihub.py batch list.tsv --outdir ~/papers \
 | 选项 | 子命令 | 作用 |
 |---|---|---|
 | `--outdir DIR` | 两者 | 输出目录，默认取 `SCIHUB_OUTDIR`（见下文） |
-| `--attach ITEM` / `--attach` | fetch / batch | 需要 scira。用 `scira add --to` 挂载核验通过的文件，条目的 DOI 必须与该行一致 |
-| `--expect TITLE` | fetch | 核验用的参考标题，前两页没有印 DOI 时使用 |
+| `--expect TITLE` | fetch | 核验用的参考标题，默认取 Sci-Hub 页面标题 |
 | `--name NAME` | fetch | 输出文件名，默认由 DOI 转换而来 |
 | `--headed` | 两者 | 显示浏览器窗口，用于验证一直不通过的情况 |
 | `--base URL` | 两者 | 镜像，多个用逗号分隔，按顺序尝试 |
 | `--redo` | batch | 忽略之前的 `batch-report.json` |
-| `--no-verify` | fetch | 核验失败也保留并挂载。不建议使用，应先打开文件确认，再用 `--expect` |
 
 ## 环境变量
 
 | 变量 | 默认值 | 含义 |
 |---|---|---|
 | `SCIHUB_BASE` | `https://sci-hub.jp,https://sci-hub.kr` | 镜像，按顺序尝试，本次运行沿用可用的那个 |
-| `SCIHUB_OUTDIR` | 有 `~/.scira` 时为 `~/.scira/tmp/scihub-<日期>`，否则为 `~/Downloads/scihub-<日期>` | 默认输出目录 |
+| `SCIHUB_OUTDIR` | `~/Downloads/scihub-<日期>` | 默认输出目录 |
 | `SCIHUB_STATE_DIR` | `$XDG_STATE_HOME/scihub`，否则为 `~/.local/state/scihub` | 浏览器会话和请求限速记录 |
 | `SCIHUB_MIN_GAP` | `10` | 两次网站请求的最短间隔（秒），用锁保证跨进程有效 |
 | `SCIHUB_ITEM_TIMEOUT` | `240` | 单篇论文浏览器阶段的时限（秒） |
@@ -122,7 +119,7 @@ nohup python3 <skill-dir>/scihub.py batch list.tsv --outdir ~/papers \
 | `<state-dir>/scihub-browser-state.json` | 已通过验证的浏览器会话，可以少做一次验证，请保留 |
 | `<state-dir>/scihub-last-request{,.lock}` | 请求限速的时间戳和锁 |
 
-核验失败的文件会留在磁盘上供检查，默认不会挂载。脚本不会直接写 `scira.db`，只通过 `scira add` 写入。
+核验失败的文件会留在磁盘上供检查，报告中为 `ok: false`。
 
 ## 自检
 
@@ -134,9 +131,18 @@ python3 <skill-dir>/selftest.py
 
 ## 失败类型
 
-每次失败都有一个 `kind`。`missing`、`bad-id` 和 `mismatch` 是最终结果。`gate`、`timeout`、
+每次失败都有一个 `kind`。`missing` 和 `bad-id` 是最终结果。`gate`、`timeout`、
 `network`、`unexpected` 和 `not-pdf` 是临时问题，晚些时候重跑一次即可。遇到 `blocked`
 （DDoS-Guard 拦截）要等几个小时再重跑，不要尝试绕过。每种类型的下一步见 `SKILL.md` 中的表格。
+
+## 2.0.0 的变化
+
+- 本技能只负责下载和核验。移除 `--attach`、TSV 的条目列和 `mismatch` 类型。仍带条目列的 TSV 会
+  直接报错。
+- 移除 `--no-verify`。核验失败的文件本来就会保留。
+- 身份核验更严：即使印有 DOI，标题也必须作为标题出现。
+- 出版商网址会去掉 `/full`、`v1.full.pdf` 这类后缀。
+- 意外错误只影响批量任务中的一行，不会中断其余各行。
 
 ## 👤 作者
 

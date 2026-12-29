@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch a paper PDF from Sci-Hub, verify it, and optionally attach it to a scira item.
+"""Fetch a paper PDF from Sci-Hub and verify it.
 
 Runs on macOS and Linux (WSL on Windows). Measured on 2026-12-11; every design
 decision below comes from it.
@@ -33,7 +33,7 @@ decision below comes from it.
     "Sci-Hub: リクエストに該当する論文が見つかりません".
   * The download. The article carries href="/download/<path>/<file>.pdf" and
     that path serves application/pdf without a cookie, so the bytes are fetched
-    separately and checked before anything is attached. A 13.6 MB PDF took
+    separately and checked before they are kept. A 13.6 MB PDF took
     longer than 240 s on 2026-12-11, so the download has a stall timeout
     (no byte for SCIHUB_STALL s), not a total cap.
 
@@ -42,10 +42,12 @@ disk, so "one request in flight, 10 s apart" holds across processes and jobs.
 Override the gap only for a deliberate one-off: SCIHUB_MIN_GAP=<seconds>.
 
 Nothing here is tied to one user: paths come from SCIHUB_STATE_DIR and
-SCIHUB_OUTDIR or the defaults below, and scira is needed only for --attach.
+SCIHUB_OUTDIR or the defaults below. The job ends with
+a verified PDF and a JSON report.
 """
 import argparse
 import contextlib
+import html
 import json
 import math
 import os
@@ -55,6 +57,7 @@ import signal
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 
@@ -70,14 +73,10 @@ def default_state_dir(env=os.environ):
     return os.path.expanduser(env.get("SCIHUB_STATE_DIR") or os.path.join(base, "scihub"))
 
 
-def default_outdir(env=os.environ, scira_root="~/.scira"):
-    """SCIHUB_OUTDIR, else scira's tmp directory when there is a scira library,
-    else ~/Downloads. The last two get a dated subdirectory."""
-    if env.get("SCIHUB_OUTDIR"):
-        return env["SCIHUB_OUTDIR"]
-    root = (os.path.join(scira_root, "tmp") if os.path.isdir(os.path.expanduser(scira_root))
-            else "~/Downloads")
-    return os.path.join(root, time.strftime("scihub-%Y%m%d"))
+def default_outdir(env=os.environ):
+    """SCIHUB_OUTDIR, else a dated directory under ~/Downloads."""
+    return env.get("SCIHUB_OUTDIR") or os.path.join(
+        "~/Downloads", time.strftime("scihub-%Y%m%d"))
 
 
 # The live host moves between sci-hub.jp and sci-hub.kr; the dead one answers 200
@@ -104,6 +103,11 @@ EPMC = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 NATURE_RE = re.compile(r"nature\.com/articles/([a-z0-9.\-]+)", re.I)
 DOWNLOAD_RE = re.compile(r'href\s*=\s*["\'](/download/[^"\']+)')
 DOI_RE = re.compile(r'10\.\d{4,9}/[^\s"\'&]+')
+DOI_ORG_RE = re.compile(r"\bdoi\.org/", re.I)
+URL_TAIL_RE = re.compile(
+    r"(?:/(?:full|fulltext|full-text|abstract|pdf|epdf|pdfdirect|html|meta|summary)/?"
+    r"|\.(?:full|full-text|abstract|pdf|html?)|/)$", re.I)
+PREPRINT_VERSION_RE = re.compile(r"^(10\.(?:1101|64898)/[\d.]*\d)v\d+$", re.I)
 PMCID_RE = re.compile(r"^(?:pmcid:?\s*)?(PMC\d+)$", re.I)
 PMID_RE = re.compile(r"^(?:pmid:?\s*)?(\d{5,9})$", re.I)
 # "no paper matching the request" and, since 2026-12-16, "this paper is not
@@ -120,7 +124,7 @@ GATE_MARKS = ("ロボット", "로봇")  # "are you a robot?" on sci-hub.jp / sc
 
 # Failure kinds. FINAL ones will not change on a retry, so a resumed batch skips
 # them and the agent routes them elsewhere; the rest are worth one more run.
-FINAL_KINDS = {"bad-id", "missing", "mismatch"}
+FINAL_KINDS = {"bad-id", "missing"}
 RETRY_KINDS = {"gate", "blocked", "network", "timeout", "unexpected", "not-pdf"}
 
 
@@ -205,6 +209,15 @@ def _clean_doi(raw):
     return doi
 
 
+def _strip_url_tail(doi):
+    """Drop what a publisher URL appends to the DOI: /full, .full.pdf, .pdf."""
+    while True:
+        cut = URL_TAIL_RE.sub("", doi)
+        if cut == doi:
+            return doi
+        doi = cut
+
+
 def resolve_pubmed(kind, value):
     """PMID or PMCID -> DOI through Europe PMC (covers all of PubMed, not only PMC)."""
     q = f"EXT_ID:{value} AND SRC:MED" if kind == "pmid" else f"PMCID:{value}"
@@ -228,7 +241,12 @@ def normalize_ident(ident, resolve=True):
     text = urllib.parse.unquote(ident.strip())
     m = DOI_RE.search(text)
     if m:
-        return _clean_doi(m.group(0))
+        doi = _clean_doi(m.group(0))
+        # A doi.org URL ends with the DOI itself; any other URL may add a view.
+        if re.search(r"https?://|www\.", text, re.I) and not DOI_ORG_RE.search(text):
+            doi = _strip_url_tail(doi)
+        # bioRxiv and medRxiv register one DOI for all versions.
+        return PREPRINT_VERSION_RE.sub(r"\1", doi)
     # nature.com article URLs carry the suffix only; 10.1038 is the prefix.
     m = NATURE_RE.search(text)
     if m:
@@ -253,50 +271,8 @@ def clean_page_title(title):
     """'Sci-Hub. Symbolic arithmetic ... / Nature, 2007' -> the paper title."""
     t = re.sub(r"^\s*Sci-Hub\s*[.:|\-]\s*", "", title or "")
     t = re.sub(r"\s+/\s+[^/]*,\s*\d{4}\s*$", "", t)
-    return t.strip()
-
-
-# ---------------------------------------------------------------- scira (optional)
-
-def need_scira():
-    if not shutil.which("scira"):
-        die("--attach needs the scira command on PATH; run without --attach to only "
-            "download and verify")
-
-
-def scira_item(item):
-    """(title, doi) of a scira item, or (None, None) when it cannot be read."""
-    try:
-        r = subprocess.run(["scira", "get", item, "--json"],
-                           capture_output=True, text=True, errors="replace", timeout=120)
-        d = json.loads(r.stdout) if r.returncode == 0 else {}
-    except Exception:
-        d = {}
-    return d.get("title") or None, (d.get("doi") or None)
-
-
-def check_item(item, doi):
-    """Refuse to fetch for an item whose stored DOI names a different paper:
-    a swapped TSV row would otherwise attach the wrong PDF."""
-    title, item_doi = scira_item(item)
-    if item_doi and item_doi.lower() != doi.lower():
-        raise FetchError(f"item {item} stores DOI {item_doi}, not {doi}; "
-                         f"fix the row", "mismatch")
-    return title
-
-
-def attach(path, item):
-    """scira add --to takes a 10 s lease per external request, so allow it to be slow."""
-    try:
-        r = subprocess.run(["scira", "add", "--to", item, path],
-                           capture_output=True, text=True, errors="replace", timeout=1800)
-    except subprocess.TimeoutExpired:
-        raise FetchError(f"scira add --to {item} hit the 30 min cap", "attach")
-    out = (r.stdout or r.stderr).strip()
-    if r.returncode != 0:
-        raise FetchError(f"scira add --to {item} exited {r.returncode}: {out[-300:]}",
-                         "attach")
-    return out
+    t = t.strip()
+    return "" if t.lower() == "sci-hub" else t
 
 
 # ---------------------------------------------------------------- the site
@@ -308,23 +284,23 @@ def page_state(pg):
     Altcha widget in its hidden reporting dialog.
     """
     try:
-        html = pg.content()
+        page = pg.content()
     except FetchError:
         raise  # the deadline fired: never swallow it
     except Exception:
         return "nav"
-    if DOWNLOAD_RE.search(html):
+    if DOWNLOAD_RE.search(page):
         return "article"
-    if any(m in html for m in NOT_FOUND) or SCINET_RE.search(html):
+    if any(m in page for m in NOT_FOUND) or SCINET_RE.search(page):
         return "missing"
     # The site's DDoS-Guard front answers 403 with its own page (seen 2026-12-16).
     # Back off; never try to get past it.
-    if "ddos-guard" in html.lower():
+    if "ddos-guard" in page.lower():
         return "blocked"
-    if "captcha/solution/" in html or any(m in html for m in GATE_MARKS):
+    if "captcha/solution/" in page or any(m in page for m in GATE_MARKS):
         return "gate"
     # This host is not serving the site any more; the caller tries the next base.
-    if AD_RE.search(html):
+    if AD_RE.search(page):
         return "ad"
     return "unknown"
 
@@ -414,13 +390,13 @@ def read_article_at(ctx, doi, base):
         if st != "article":
             raise FetchError(f"unexpected page for {doi}: state={st}, HTTP {status}, "
                              f"title={title[:60]!r}", "unexpected")
-        html = pg.content()
+        page = pg.content()
     finally:
         try:
             pg.close()
         except Exception:
             pass
-    links = DOWNLOAD_RE.findall(html)
+    links = DOWNLOAD_RE.findall(page)
     if not links:
         raise FetchError(f"article page for {doi} carries no /download/ link", "unexpected")
     return urllib.parse.urljoin(base + "/", links[0]), title
@@ -488,21 +464,58 @@ def ocr_text(path, pages=2, dpi=200):
     return "\n".join(out)
 
 
-def title_words(title):
-    seen = []
-    for w in re.split(r"\W+", (title or "").lower()):
-        if len(w) > 4 and w not in seen:
-            seen.append(w)
-    return seen[:8]
+def plain(text):
+    """Lower case, no markup, no ligatures or accents, words joined over line breaks."""
+    text = re.sub(r"</?[a-z][^<>]*>", "", html.unescape(html.unescape(text or "")), flags=re.I)
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c)).lower()
+    return re.sub(r"[-\u00ad\u2010\u2011]\s*\n\s*", "", text)
+
+
+def tokens(text):
+    return re.findall(r"[^\W_]+", plain(text))
+
+
+def doi_printed(doi, raw):
+    """True when the whole DOI is printed, not only the start of a longer one.
+
+    A DOI broken across lines ("s41586-\\n022-05141-x") comes out of pdftotext
+    with the hyphen dropped, so whitespace and hyphens are optional anywhere.
+    """
+    chars = re.sub(r"[\s-]", "", doi.lower())
+    rx = r"(?<!\d)" + r"[\s-]*".join(map(re.escape, chars)) + r"(?![a-z0-9])"
+    return re.search(rx, raw.lower()) is not None
+
+
+def title_match(title, raw):
+    """How the title appears in the text: ('phrase' | 'words' | None, note).
+
+    'phrase' is the title as printed, ignoring spaces and punctuation. 'words' is
+    at least 80% of its long words, and at least 4, inside one title-sized window:
+    words scattered over two pages only show that two papers share a field.
+    """
+    want, have = tokens(title), tokens(raw)
+    squeezed = "".join(want)
+    if squeezed and squeezed in "".join(have):
+        return "phrase", "title printed on page 1-2"
+    words = list(dict.fromkeys(w for w in want if len(w) > 4))
+    span, best = 2 * len(want) + 10, 0
+    for i in range(0, max(1, len(have) - span + 1)):
+        window = "".join(have[i:i + span])
+        best = max(best, sum(w in window for w in words))
+    need = max(4, math.ceil(0.8 * len(words)))
+    return ("words" if best >= need else None,
+            f"title words found together: {best}/{len(words)}, need {need}")
 
 
 def verify(path, doi, ref_title=None):
     """Check the bytes are a real PDF of the requested paper. Returns (ok, notes).
 
-    Identity: the DOI printed on page 1 or 2 (page 1 may be a JSTOR or T&F
-    cover), or else agreement with a reference title from outside the file:
-    --expect, the scira item, or the Sci-Hub page. The file's own metadata
-    title is never the reference, because a wrong PDF agrees with itself.
+    Identity comes from page 1 or 2 (page 1 may be a JSTOR or T&F cover). The
+    reference title is --expect or the Sci-Hub page title, and it must agree even
+    when the DOI is printed, because a commentary or an erratum prints the DOI of
+    the paper it is about. The file's own metadata title is never the reference:
+    a wrong PDF agrees with itself.
     """
     with open(path, "rb") as f:
         head = f.read(5)
@@ -523,26 +536,27 @@ def verify(path, doi, ref_title=None):
         ocr = ocr_text(path)
         notes.append(f"little or no text layer; OCR read {len(ocr.strip())} chars")
         raw += "\n" + ocr  # keep the short text: OCR is optional and may read nothing
-    # A DOI broken across lines ("s41586-\n022-05141-x") comes out of pdftotext
-    # with the hyphen dropped, so whitespace and hyphens are ignored on both sides.
-    if re.sub(r"[\s-]", "", doi.lower()) in re.sub(r"[\s-]", "", raw.lower()):
-        return True, notes + ["DOI printed on page 1-2"]
-    text = re.sub(r"\s+", " ", re.sub(r"-\s*\n\s*", "", raw)).lower()
-    words = title_words(ref_title)
-    if not words:
-        return False, notes + ["DOI not on page 1-2 and no reference title to compare; "
-                               "pass --expect TITLE"]
-    hits = sum(1 for w in words if w in text)
-    need = min(len(words), max(2, math.ceil(len(words) / 2)))
-    notes.append(f"DOI not on page 1-2; title words matched {hits}/{len(words)}")
-    if hits < need:
-        return False, notes + [f"page 1 does not look like the paper: {text[:120]!r}"]
-    return True, notes
+    printed = doi_printed(doi, raw)
+    notes.append("DOI printed on page 1-2" if printed else "DOI not on page 1-2")
+    want = tokens(ref_title)
+    if not want:
+        if printed:
+            return True, notes + ["no reference title to compare"]
+        return False, notes + ["no reference title to compare; pass --expect TITLE"]
+    how, note = title_match(ref_title, raw)
+    notes.append(note)
+    # Without the DOI a short phrase ("Regulatory T cells") proves nothing.
+    if how == "phrase" and not printed and (len(want) < 4 or len("".join(want)) < 25):
+        return False, notes + ["title too short to identify the paper without its DOI"]
+    if how:
+        return True, notes
+    start = re.sub(r"\s+", " ", raw).strip()[:120]
+    return False, notes + [f"page 1-2 does not show the reference title: {start!r}"]
 
 
 # ---------------------------------------------------------------- one paper
 
-def fetch_one(ctx, doi, outdir, name=None, expect=None, item_title=None):
+def fetch_one(ctx, doi, outdir, name=None, expect=None):
     """Download and verify one paper. Returns a report dict; raises FetchError."""
     with Deadline(ITEM_TIMEOUT):
         url, page_title = read_article(ctx, doi)
@@ -551,7 +565,7 @@ def fetch_one(ctx, doi, outdir, name=None, expect=None, item_title=None):
     if not path.lower().endswith(".pdf"):
         path += ".pdf"
     status, size = download(url, f"{BASE}/{doi}", path)
-    refs = [(expect, "expect"), (item_title, "scira"),
+    refs = [(expect, "expect"),
             (clean_page_title(page_title), "sci-hub page")]
     ref, source = next(((t, s) for t, s in refs if t), (None, None))
     ok, notes = verify(path, doi, ref)
@@ -610,42 +624,44 @@ def cmd_fetch(a):
     rep = {"ident": a.ident, "ok": False}
     try:
         doi = rep["doi"] = normalize_ident(a.ident)
-        item_title = check_item(a.attach, doi) if a.attach else None
         with sync_playwright() as pw:
             br = Browser(pw, a.headed)
             try:
-                rep = fetch_one(br.ctx, doi, outdir, a.name, a.expect, item_title)
+                rep = fetch_one(br.ctx, doi, outdir, a.name, a.expect)
             finally:
                 br.close()
-    except FetchError as e:
-        rep.update(kind=e.kind, error=str(e))
-        print(json.dumps(rep, ensure_ascii=False, indent=1))
+    except Exception as e:
+        rep.update(failure(e))
+    print(json.dumps(rep, ensure_ascii=False, indent=1))
+    if not rep["ok"]:
         raise SystemExit(1)
 
-    if not rep["ok"] and not a.no_verify:
-        print(json.dumps(rep, ensure_ascii=False, indent=1))
-        raise SystemExit("verification failed; the file is kept in place, nothing attached")
-    if a.attach:
-        try:
-            rep["attached"], rep["attach_log"] = True, attach(rep["path"], a.attach)
-        except FetchError as e:
-            rep["attached"], rep["attach_log"] = False, str(e)
-    print(json.dumps(rep, ensure_ascii=False, indent=1))
-    if a.attach and not rep["attached"]:
-        raise SystemExit(1)
+
+def failure(e):
+    """kind and error of any exception, so a report is written for every failure."""
+    if isinstance(e, FetchError):
+        return {"kind": e.kind, "error": str(e)}
+    first = (str(e).splitlines() or [""])[0]
+    return {"kind": "unexpected", "error": f"{type(e).__name__}: {first}"}
 
 
 def read_batch(path):
-    """One row per line: id [tab scira-item [tab expected title]]. '#' is a comment."""
+    """One row per line: id [tab expected title]. '#' is a comment."""
     rows = []
-    for n, line in enumerate(open(path, encoding="utf-8"), 1):
+    with open(path, encoding="utf-8-sig") as f:
+        lines = f.read().splitlines()
+    for n, line in enumerate(lines, 1):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        parts = [p.strip() for p in re.split(r"\t|\s\|\s", line)]
-        parts += [""] * (3 - len(parts))
-        rows.append({"line": n, "doi": parts[0], "item": parts[1] or None,
-                     "expect": parts[2] or None})
+        parts = [p.strip() for p in line.split("\t")]
+        expect = parts[1] if len(parts) > 1 else ""
+        # Version 1 had a library item id in column 2. Read as a title it would
+        # fail every row, so stop before the first request instead.
+        if len(parts) > 2 or re.fullmatch(r"[A-Za-z0-9_-]+", expect):
+            die(f"{path} line {n}: want 'identifier [TAB expected title]', got {line!r}; "
+                f"the item column of version 1 is gone")
+        rows.append({"line": n, "doi": parts[0], "expect": expect or None})
     return rows
 
 
@@ -679,29 +695,9 @@ def reusable(old):
 def run_row(br, row, outdir, prev, a):
     ident = row["doi"]
     old = None if a.redo else prev.get(ident)
-    keep = reusable(old)
-    if keep == "final":
+    if reusable(old):
         return dict(old, resumed=True)
-    if keep == "file":
-        rep = dict(old, resumed=True)
-    else:
-        doi = normalize_ident(ident)
-        item_title = check_item(row["item"], doi) if row["item"] else None
-        try:
-            rep = fetch_one(br.ctx, doi, outdir, None, row["expect"], item_title)
-        except FetchError as e:
-            if e.kind == "timeout":
-                log("  browser stalled; relaunching it")
-                br.restart()
-            raise
-    if rep["ok"] and row["item"] and a.attach and rep.get("attached") is not True:
-        try:
-            rep["attached"], rep["attach_log"] = True, attach(rep["path"], row["item"])
-        except FetchError as e:
-            rep["attached"], rep["attach_log"] = False, str(e)
-    if not isinstance(rep.get("attached"), bool):
-        rep["attached"] = None
-    return rep
+    return fetch_one(br.ctx, normalize_ident(ident), outdir, None, row["expect"])
 
 
 def cmd_batch(a):
@@ -710,8 +706,6 @@ def cmd_batch(a):
     rows = read_batch(a.file)
     if not rows:
         die(f"no rows in {a.file}")
-    if any(r["item"] for r in rows) and not shutil.which("scira"):
-        log("scira is not on PATH: the item column is ignored, so rows get no item DOI check")
     outdir = os.path.abspath(os.path.expanduser(a.outdir))
     os.makedirs(outdir, exist_ok=True)
     report = os.path.join(outdir, "batch-report.json")
@@ -725,10 +719,18 @@ def cmd_batch(a):
                 log(f"[{i}/{len(rows)}] {row['doi']}")
                 try:
                     rep = run_row(br, row, outdir, prev, a)
-                except FetchError as e:
+                except Exception as e:
+                    # Not only FetchError: a dead browser or a pdftotext timeout
+                    # must cost one row, not the rest of the batch.
                     rep = {"doi": row["doi"], "path": None, "ok": False, "checks": [],
-                           "kind": e.kind, "error": str(e), "attached": None}
-                rep.update(ident=row["doi"], line=row["line"], item=row["item"])
+                           **failure(e)}
+                    if not isinstance(e, FetchError) or e.kind == "timeout":
+                        log("  relaunching the browser")
+                        try:
+                            br.restart()
+                        except Exception as e2:
+                            stopped = f"the browser does not relaunch: {failure(e2)['error']}"
+                rep.update(ident=row["doi"], line=row["line"])
                 results.append(rep)
                 # Written after every row, so a killed job still leaves its record;
                 # rows not reached yet keep their previous record.
@@ -737,11 +739,13 @@ def cmd_batch(a):
                 br.save()
                 tag = "resumed " if rep.get("resumed") else ""
                 if rep["ok"]:
-                    att = {True: ", attached", False: ", ATTACH FAILED"}.get(rep["attached"], "")
-                    log(f"  {tag}ok{att} ({time.time() - t0:.0f} s)")
+                    log(f"  {tag}ok ({time.time() - t0:.0f} s)")
                 else:
                     log(f"  {tag}FAIL [{rep['kind']}]: "
                         f"{rep.get('error') or (rep['checks'] or ['?'])[-1]}")
+                if stopped:
+                    log("  " + stopped)
+                    break
                 if rep.get("kind") != "blocked" or rep.get("resumed"):
                     blocks = 0 if not rep.get("resumed") else blocks
                     continue
@@ -767,10 +771,9 @@ def cmd_batch(a):
     summary = {"report": report, "stopped": stopped, "total": len(results),
                "ok": sum(1 for r in results if r["ok"]),
                "failed": failed,
-               "retry": [d for k, ds in failed.items() if k in RETRY_KINDS for d in ds],
-               "attach_failed": [r["doi"] for r in results if r.get("attached") is False]}
+               "retry": [d for k, ds in failed.items() if k in RETRY_KINDS for d in ds]}
     print(json.dumps(summary, ensure_ascii=False, indent=1))
-    if failed or summary["attach_failed"] or stopped:
+    if failed or stopped:
         raise SystemExit(1)
 
 
@@ -785,25 +788,18 @@ def main():
                         help="show the browser (debugging a gate that will not clear)")
 
     ap = argparse.ArgumentParser(
-        description="Fetch a paper PDF from Sci-Hub and optionally attach it to a scira item.")
+        description="Fetch a paper PDF from Sci-Hub and verify it.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     f = sub.add_parser("fetch", parents=[common], help="fetch one paper")
     f.add_argument("ident", help="DOI, doi.org or publisher URL, PMID or PMCID")
     f.add_argument("--name", help="filename (default: the DOI, made filesystem-safe)")
     f.add_argument("--expect", metavar="TITLE",
-                   help="expected title, used when page 1-2 prints no DOI")
-    f.add_argument("--attach", metavar="ITEM",
-                   help="scira item to attach to; its DOI must match and its title "
-                        "becomes the expected title")
-    f.add_argument("--no-verify", action="store_true",
-                   help="keep and attach even when verification fails")
+                   help="reference title for the identity check (default: the Sci-Hub page title)")
 
     b = sub.add_parser("batch", parents=[common],
                        help="fetch many papers from a TSV list, sequentially, resumable")
-    b.add_argument("file", help="TSV: id [tab scira-item [tab expected title]]")
-    b.add_argument("--attach", action="store_true",
-                   help="attach every verified file to its item (slow: scira add)")
+    b.add_argument("file", help="TSV: id [tab expected title]")
     b.add_argument("--redo", action="store_true",
                    help="ignore the previous batch-report.json and fetch every row again")
 
@@ -812,8 +808,6 @@ def main():
         if not shutil.which(tool):
             die(f"{tool} is not on PATH; it is required to verify a download "
                 f"(install poppler: brew install poppler, or apt install poppler-utils)")
-    if a.attach:
-        need_scira()
     bases = [b.strip().rstrip("/") for b in a.base.split(",") if b.strip()]
     if not bases:
         die("--base is empty")
