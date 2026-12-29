@@ -8,10 +8,9 @@
 
 **English** · [中文](README_CN.md)
 
-Fetches a paper's PDF from Sci-Hub when no open-access copy exists, checks that the
-file is the requested paper, and can attach it to a scira library item. It handles
-one paper or a resumable batch from a TSV. scira is optional: without it you get
-verified PDFs in a folder.
+Fetches a paper's PDF from Sci-Hub when no open-access copy exists, and checks
+that the file is the requested paper. It handles one paper or a resumable batch from a
+TSV, and leaves verified PDFs and a JSON report in a folder.
 
 Sci-Hub serves copies of paywalled papers without the publisher's permission. Whether
 you may use it depends on your local law and your institution's rules. You decide, and
@@ -50,7 +49,7 @@ format works too: clone it into that agent's skills directory. The commands belo
 `<skill-dir>` for the clone's path. The script also runs on its own, without an agent.
 To update, run `git pull` in that directory.
 
-Your own conventions (job runner, log paths, which paid service to use next) go in
+Your own conventions (job runner, log and output paths) go in
 `~/.config/scihub/local.md`, a free-form note that agents read when it exists. It
 lives outside this directory, so sharing the skill does not share it.
 
@@ -63,7 +62,6 @@ lives outside this directory, so sharing the skill does not share it.
 - poppler (`pdfinfo`, `pdftotext`, `pdftoppm`) to check the PDF:
   `brew install poppler` or `apt install poppler-utils`.
 - Optional: `tesseract`, to OCR scanned PDFs that have no text layer.
-- Optional: `scira` on `PATH`, only for `--attach` and the item checks.
 
 ## Where it sits in the PDF route
 
@@ -73,11 +71,11 @@ Try the cheapest route first:
 2. An Unpaywall repository copy.
 3. Europe PMC or PMC, when the record is in the OA subset.
 4. **This skill.**
-5. Routes that cost money or points, such as interlibrary loan or ablesci (科研通).
+5. Routes that cost money or points, such as interlibrary loan or paid document delivery.
 
 ## Quick start
 
-One paper (add `--attach <item>` to attach it to a scira item):
+One paper:
 
 ```bash
 python3 <skill-dir>/scihub.py fetch 10.1038/s41586-022-05141-x --outdir ~/papers
@@ -88,7 +86,7 @@ resolves it to a DOI before it contacts the site. Each paper takes 20 to 90 s, a
 the script prints one JSON report.
 
 Many papers: write a TSV with one row per paper, in the form
-`identifier [TAB scira-item [TAB expected title]]`. Then run it in the
+`identifier [TAB expected title]`. Then run it in the
 background:
 
 ```bash
@@ -105,20 +103,18 @@ To resume, run the same command again. Rows that are already done are skipped.
 | Option | Subcommand | Effect |
 |---|---|---|
 | `--outdir DIR` | both | Output directory, default `SCIHUB_OUTDIR` (see below) |
-| `--attach ITEM` / `--attach` | fetch / batch | Needs scira. Attach each verified file with `scira add --to`. The item's DOI must match the row's DOI |
-| `--expect TITLE` | fetch | Reference title for the identity check, used when page 1-2 prints no DOI |
+| `--expect TITLE` | fetch | Reference title for the identity check, default the Sci-Hub page title |
 | `--name NAME` | fetch | Output filename, default the DOI made filesystem-safe |
 | `--headed` | both | Show the browser, for a gate that will not clear |
 | `--base URL` | both | Mirror, or several comma-separated and tried in order |
 | `--redo` | batch | Ignore the previous `batch-report.json` |
-| `--no-verify` | fetch | Keep and attach a file that fails verification. Avoid it: open the file and use `--expect` instead |
 
 ## Environment variables
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `SCIHUB_BASE` | `https://sci-hub.jp,https://sci-hub.kr` | Mirrors, tried in order; the live one is kept for the run |
-| `SCIHUB_OUTDIR` | `~/.scira/tmp/scihub-<date>` if `~/.scira` exists, else `~/Downloads/scihub-<date>` | Default output directory |
+| `SCIHUB_OUTDIR` | `~/Downloads/scihub-<date>` | Default output directory |
 | `SCIHUB_STATE_DIR` | `$XDG_STATE_HOME/scihub`, else `~/.local/state/scihub` | Browser session and request throttle |
 | `SCIHUB_MIN_GAP` | `10` | Minimum seconds between site requests, enforced across processes by a lock |
 | `SCIHUB_ITEM_TIMEOUT` | `240` | Deadline in seconds for the browser phase of one paper |
@@ -133,8 +129,7 @@ To resume, run the same command again. Rows that are already done are skipped.
 | `<state-dir>/scihub-browser-state.json` | Cleared browser session, reused to skip a gate round. Keep it |
 | `<state-dir>/scihub-last-request{,.lock}` | Request throttle stamp and its lock |
 
-A file that fails verification stays on disk for inspection and is not attached, unless you pass `--no-verify`.
-The script never writes `scira.db` directly. Its only write path is `scira add`.
+A file that fails verification stays on disk for inspection and has `ok: false` in its report.
 
 ## Self-check
 
@@ -146,11 +141,20 @@ python3 <skill-dir>/selftest.py
 
 ## Failures
 
-Every failure has a `kind`. `missing`, `bad-id` and `mismatch` are final.
+Every failure has a `kind`. `missing` and `bad-id` are final.
 `gate`, `timeout`, `network`, `unexpected` and `not-pdf` are transient: rerun the
 batch once, later. After `blocked` (DDoS-Guard), wait hours before rerunning, and
 never try to get past the block. `SKILL.md` has the full table with the next step for
 each kind.
+
+## Changes in 2.0.0
+
+- The skill only downloads and verifies. Removed `--attach`, the item column of the TSV
+  and the `mismatch` kind. A TSV with the old column is refused.
+- Removed `--no-verify`. A failed file is kept anyway.
+- Stricter identity check: the title must be printed as a title, even next to the DOI.
+- Publisher URLs lose tails such as `/full` and `v1.full.pdf`.
+- An unexpected error costs one row of a batch, not the rest of it.
 
 ## 👤 Author
 

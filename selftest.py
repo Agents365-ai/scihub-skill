@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Network-free checks for scihub.py. Run: python3 selftest.py"""
+import contextlib
 import hashlib
+import io
 import json
 import os
 import sys
 import tempfile
 import time
+import types
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scihub as s  # noqa: E402
@@ -48,6 +51,16 @@ def check_identifiers():
         "(see https://doi.org/10.1038/nature05850).": "10.1038/nature05850",
         "https://doi.org/10.1002%2F%28SICI%291097-0258%2819980430%2917%3A8%3C857%3A%3AAID-SIM777%3E3.0.CO%3B2-E":
             "10.1002/(SICI)1097-0258(19980430)17:8<857::AID-SIM777>3.0.CO;2-E",
+        # What a publisher URL appends is not part of the DOI.
+        "https://www.frontiersin.org/articles/10.3389/fimmu.2020.00001/full": "10.3389/fimmu.2020.00001",
+        "https://onlinelibrary.wiley.com/doi/10.1002/adma.202000001/full": "10.1002/adma.202000001",
+        "https://link.springer.com/content/pdf/10.1007/s00262-020-02500-1.pdf": "10.1007/s00262-020-02500-1",
+        "https://www.science.org/doi/pdf/10.1126/science.aaa4812": "10.1126/science.aaa4812",
+        "https://www.biorxiv.org/content/10.1101/2020.01.01.123456v1.full.pdf": "10.1101/2020.01.01.123456",
+        "https://www.biorxiv.org/content/10.1101/2020.01.01.123456v2": "10.1101/2020.01.01.123456",
+        # A bare DOI or a doi.org URL is taken as it is.
+        "10.9999/journal/full": "10.9999/journal/full",
+        "https://doi.org/10.9999/journal/full": "10.9999/journal/full",
     }
     for given, want in cases.items():
         got = s.normalize_ident(given, resolve=False)
@@ -70,6 +83,7 @@ def check_page_title():
         "Sci-Hub. Group 3 innate lymphoid cells mediate intestinal selection of commensal"
     ) == "Group 3 innate lymphoid cells mediate intestinal selection of commensal"
     assert s.clean_page_title("") == ""
+    assert s.clean_page_title("Sci-Hub") == ""
 
 
 class FakePage:
@@ -155,7 +169,7 @@ def check_verify():
         p = os.path.join(d, "doi.pdf")
         make_pdf(p, ["Article", "https://doi.org/10.1038/s41586-", "022-05141-x"])
         ok, notes = s.verify(p, doi)
-        assert ok and "DOI printed" in notes[-1], notes
+        assert ok and "DOI printed on page 1-2" in notes, notes
 
         # Little text and no OCR tool: the text that is there still counts.
         real = s.ocr_text
@@ -174,26 +188,122 @@ def check_verify():
         ok, notes = s.verify(p, doi, title)
         assert ok, notes
         ok, notes = s.verify(p, doi, "Symbolic arithmetic knowledge without instruction")
-        assert not ok and "does not look like" in notes[-1], notes
+        assert not ok and "does not show" in notes[-1], notes
         # Without a reference title, identity is unproven: reject.
         ok, notes = s.verify(p, doi, None)
         assert not ok and "--expect" in notes[-1], notes
+
+        # Two papers of one field share words; that is not the title.
+        make_pdf(p, ["Exhausted CD8 T cells in melanoma",
+                     "The immune response of tumour cells to checkpoint blockade in patients"])
+        ok, notes = s.verify(p, doi, "Regulatory T cells and immune tolerance")
+        assert not ok, notes
+        # A short phrase without the DOI proves nothing.
+        ok, notes = s.verify(p, doi, "Immune response")
+        assert not ok and "too short" in notes[-1], notes
+        # A commentary prints the DOI of the paper it is about.
+        make_pdf(p, ["News and Views: a comment on another paper in this issue",
+                     "Refers to https://doi.org/" + doi])
+        ok, notes = s.verify(p, doi, title)
+        assert not ok and "DOI printed on page 1-2" in notes, notes
+        # The requested DOI is only the start of the printed one.
+        make_pdf(p, ["Some article with enough text on the page to skip the OCR step",
+                     "doi 10.1038/nature05850"])
+        assert not s.verify(p, "10.1038/nature0585")[0]
+        assert s.verify(p, "10.1038/nature05850")[0]
+        # Markup and entities in the site's title do not matter.
+        make_pdf(p, ["Commensal bacteria-specific CD4+ T cells are selected in the gut"])
+        ok, notes = s.verify(p, doi, "Commensal bacteria\u2013specific CD4 &lt;sup&gt;+&lt;/sup&gt; "
+                                     "T cells are selected in the gut")
+        assert ok, notes
 
 
 def check_read_batch():
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "list.tsv")
-        open(path, "w").write(
-            "# a comment\n"
-            "10.1038/a\tITEM1\tSome title\n"
-            "10.1038/b\n"
-            "\n"
-            "10.1038/c\tITEM3\n")
-        rows = s.read_batch(path)
-    assert [r["doi"] for r in rows] == ["10.1038/a", "10.1038/b", "10.1038/c"], rows
-    assert rows[0]["item"] == "ITEM1" and rows[0]["expect"] == "Some title"
-    assert rows[1]["item"] is None and rows[1]["expect"] is None
-    assert rows[2]["item"] == "ITEM3"
+
+        def rows_of(text):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            return [(r["line"], r["doi"], r["expect"]) for r in s.read_batch(path)]
+
+        assert rows_of("\ufeff# a comment\n10.1038/a\tSome title\n10.1038/b\n\n10.1038/c\t\n") == [
+            (2, "10.1038/a", "Some title"), (3, "10.1038/b", None), (5, "10.1038/c", None)]
+        # Version 1 rows carried a library item id: refuse them, never read it as a title.
+        for old in ("10.1038/a\tW9MV6N9G\n", "10.1038/a\tW9MV6N9G\tSome title\n",
+                    "10.1038/a\t\tSome title\n"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    rows_of(old)
+                except SystemExit:
+                    continue
+            raise AssertionError(f"{old!r} should be refused")
+
+
+class FakeBrowser:
+    restarts, broken, ctx = 0, False, None
+
+    def __init__(self, *a):
+        pass
+
+    def save(self):
+        pass
+
+    close = save
+
+    def restart(self):
+        FakeBrowser.restarts += 1
+        if FakeBrowser.broken:
+            raise RuntimeError("no browser")
+
+
+def check_batch():
+    """Any exception costs one row; a resumed run fetches only what is not done."""
+    saved = s.load_playwright, s.Browser, s.fetch_one
+    s.load_playwright = lambda: contextlib.nullcontext
+    s.Browser = FakeBrowser
+    tried = []
+
+    def fake(ctx, doi, outdir, name, expect):
+        tried.append(doi)
+        if doi == "10.1111/crash":
+            raise RuntimeError("Target closed\nmore")
+        if doi == "10.1111/none":
+            raise s.FetchError("no copy", "missing")
+        path = os.path.join(outdir, s.safe_name(doi))
+        open(path, "wb").close()
+        return {"doi": doi, "path": path, "ok": True, "checks": [], "kind": None, "error": None}
+
+    def run(d):
+        tried.clear()
+        out = io.StringIO()
+        a = types.SimpleNamespace(file=os.path.join(d, "l.tsv"), outdir=d, headed=False, redo=False)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                s.cmd_batch(a)
+            except SystemExit as e:
+                assert e.code == 1, e.code
+        return json.loads(out.getvalue())
+
+    try:
+        s.fetch_one = fake
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "l.tsv"), "w") as f:
+                f.write("10.1111/crash\n10.1111/none\n10.1111/good\n")
+            got = run(d)
+            assert tried == ["10.1111/crash", "10.1111/none", "10.1111/good"], tried
+            assert got["ok"] == 1 and got["retry"] == ["10.1111/crash"], got
+            assert got["failed"] == {"unexpected": ["10.1111/crash"], "missing": ["10.1111/none"]}, got
+            assert FakeBrowser.restarts == 1
+            run(d)
+            assert tried == ["10.1111/crash"], tried
+            # A browser that cannot come back stops the run and keeps the records.
+            FakeBrowser.broken = True
+            got = run(d)
+            assert got["stopped"] and got["total"] == 3, got
+    finally:
+        s.load_playwright, s.Browser, s.fetch_one = saved
+        FakeBrowser.broken = False
 
 
 def check_resume():
@@ -203,7 +313,7 @@ def check_resume():
         report = os.path.join(d, "batch-report.json")
         # One record in the pre-2026-12-16 schema (no "ident"), one in the new one.
         json.dump([
-            {"doi": "10.1038/a", "path": pdf, "ok": True, "attached": None},
+            {"doi": "10.1038/a", "path": pdf, "ok": True},
             {"ident": "10.9/x", "doi": "10.9/x", "ok": False, "kind": "missing"},
             {"ident": "10.9/y", "doi": "10.9/y", "ok": False, "kind": "gate"},
             {"ident": "10.9/z", "doi": "10.9/z", "path": os.path.join(d, "gone.pdf"),
@@ -304,30 +414,18 @@ def check_base_switch():
 
 
 def check_defaults():
-    """No path depends on one user's setup, and scira is optional."""
+    """No path depends on one user's setup."""
     home = os.path.expanduser("~")
     assert s.default_state_dir({}) == os.path.join(home, ".local/state/scihub")
     assert s.default_state_dir({"XDG_STATE_HOME": "/x"}) == "/x/scihub"
     assert s.default_state_dir({"XDG_STATE_HOME": "/x", "SCIHUB_STATE_DIR": "/y"}) == "/y"
     assert s.default_outdir({"SCIHUB_OUTDIR": "/pdfs"}) == "/pdfs"
-    with tempfile.TemporaryDirectory() as d:
-        assert s.default_outdir({}, d).startswith(os.path.join(d, "tmp", "scihub-"))
-        assert s.default_outdir({}, os.path.join(d, "absent")).startswith("~/Downloads/scihub-")
-        path = os.environ["PATH"]
-        os.environ["PATH"] = d  # no scira here
-        try:
-            s.need_scira()
-        except SystemExit:
-            pass
-        else:
-            raise AssertionError("--attach without scira must stop before any download")
-        finally:
-            os.environ["PATH"] = path
+    assert s.default_outdir({}).startswith("~/Downloads/scihub-")
 
 
 if __name__ == "__main__":
     for fn in (check_defaults, check_identifiers, check_page_title, check_page_state, check_deadline,
-               check_verify, check_read_batch, check_resume, check_site_turn,
+               check_verify, check_read_batch, check_batch, check_resume, check_site_turn,
                check_solver, check_base_switch):
         fn()
         print(f"ok  {fn.__name__}")
